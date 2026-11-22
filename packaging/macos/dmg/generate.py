@@ -21,6 +21,8 @@ from ds_store import DSStore
 from mac_alias import Alias, TargetInfo, VolumeInfo
 from PIL import Image, ImageCms
 
+import utils.transport
+import utils.session
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Keep in sync with package.sh (volume name) and README.md (layout).
