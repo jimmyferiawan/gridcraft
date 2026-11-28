@@ -12,6 +12,8 @@ import tarfile
 import tempfile
 import unittest
 
+import utils.transport
+import utils.session
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("photo_nightly_archive", HERE / "nightly-archive.py")
 ARCHIVE = importlib.util.module_from_spec(SPEC)
