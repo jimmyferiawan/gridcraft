@@ -43,6 +43,8 @@ pub mod i18n;
 pub mod icons;
 pub mod keymap;
 pub mod keytips;
+pub mod ui_config;
+pub use ui_config::UiConfig;
 pub mod macro_editor;
 pub mod macro_ui;
 pub mod objects;
@@ -238,6 +240,8 @@ pub struct Perf {
 pub struct SheetApp {
     pub session: Session,
     pub ui: UiState,
+    pub ui_config: UiConfig,
+    pub(crate) host_opening: bool,
     /// The window chrome to draw (see [`Chrome`]).
     pub chrome: Chrome,
     /// Scroll position per (window id, sheet uid): each sheet keeps its own when sheets are

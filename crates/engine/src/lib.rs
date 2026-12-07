@@ -416,6 +416,8 @@ pub struct Prefs {
     pub enter_direction: String,
     pub autocomplete: bool,
     pub user_name: String,
+    #[serde(default)]
+    pub user_initials: String,
     pub default_font: String,
     pub default_font_size: f32,
     pub sheets_in_new_workbook: usize,
@@ -457,6 +459,7 @@ impl Default for Prefs {
             enter_direction: "down".into(),
             autocomplete: true,
             user_name: "GridCraft User".into(),
+            user_initials: String::new(),
             default_font: gridcraft_model::DEFAULT_FONT.into(),
             default_font_size: gridcraft_model::DEFAULT_FONT_SIZE,
             sheets_in_new_workbook: 1,

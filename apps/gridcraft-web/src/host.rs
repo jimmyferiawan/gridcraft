@@ -28,8 +28,10 @@ use std::rc::Rc;
 
 use craft_web_host::web::{FileData, Host, Message};
 use craft_web_host::{Mode, Outgoing, file_name, message_type};
-use gridcraft_ui_egui::{Inbox, Services, SheetApp};
+use gridcraft_ui_egui::{Inbox, Services, SheetApp, UiConfig};
+use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
 
 use crate::host_save::{SaveMessage, sync_saved};
 use crate::hostmode::open_name;
@@ -43,12 +45,23 @@ const MAX_OPEN_BYTES: u64 = 512 << 20;
 /// The longest user name taken from `?author=`.
 const MAX_AUTHOR_CHARS: usize = 200;
 
+pub enum HostEvent {
+    ConfigureUi(UiConfig),
+    RequestSave,
+    Command { command: String, args: serde_json::Value },
+    SetAuthor { name: String, initials: Option<String> },
+    SetVariables(serde_json::Value),
+}
+
 #[derive(Clone)]
 pub struct Bridge {
     host: Rc<Host>,
     save_target: Rc<SaveTarget>,
     /// Names of the files handed to the host since the last frame.
     saved: Rc<RefCell<Vec<String>>>,
+    queue: Rc<RefCell<Vec<HostEvent>>>,
+    pending_open: Rc<RefCell<Option<(String, Vec<u8>)>>>,
+    comment_tracker: Rc<RefCell<Option<(u64, usize, Option<(usize, i64)>)>>>,
 }
 
 impl Bridge {
@@ -68,13 +81,28 @@ impl Bridge {
             }
             Mode::Page => SaveTarget::Page(canvas.clone()),
         };
-        Some(Self { host: Rc::new(host), save_target: Rc::new(save_target), saved: Rc::default() })
+        Some(Self {
+            host: Rc::new(host),
+            save_target: Rc::new(save_target),
+            saved: Rc::default(),
+            queue: Rc::new(RefCell::new(Vec::new())),
+            pending_open: Rc::new(RefCell::new(None)),
+            comment_tracker: Rc::new(RefCell::new(None)),
+        })
+    }
+
+    pub fn take_pending_open(&self) -> Option<(String, Vec<u8>)> {
+        self.pending_open.borrow_mut().take()
+    }
+
+    pub fn loading_name(&self) -> Option<String> {
+        self.pending_open.borrow().as_ref().map(|(n, _)| n.clone())
     }
 
     /// Send saved and exported files to the host instead of downloading them, and hear files
     /// from it.
-    pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context) {
-        self.listen(inbox, ctx);
+    pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context, canvas: &web_sys::HtmlCanvasElement) {
+        self.listen(inbox, ctx, canvas);
         let bridge = self.clone();
         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
             if let Err(e) = bridge.post_save(name, bytes) {
@@ -83,11 +111,21 @@ impl Bridge {
         }));
     }
 
-    /// `?author=`: the host's name for the user signs new notes and comments.
-    pub fn set_author(app: &mut SheetApp, author: &str) {
+    pub fn take_events(&self) -> Vec<HostEvent> {
+        std::mem::take(&mut *self.queue.borrow_mut())
+    }
+
+    /// `?author=` & `?initials=`: the host's name for the user signs new notes and comments.
+    pub fn set_author_and_initials(app: &mut SheetApp, author: &str, initials: Option<&str>) {
         let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
         if !author.is_empty() {
             app.session.prefs.user_name = author;
+        }
+        if let Some(init) = initials {
+            let init: String = init.trim().chars().take(9).collect();
+            if !init.is_empty() {
+                app.session.prefs.user_initials = init;
+            }
         }
     }
 
@@ -106,6 +144,45 @@ impl Bridge {
         let saved = std::mem::take(&mut *self.saved.borrow_mut());
         sync_saved(&saved, app);
         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+        self.sync_comments(app);
+    }
+
+    fn sync_comments(&self, app: &SheetApp) {
+        let Some(doc) = app.session.active() else { return };
+        let doc_id = doc.uid;
+        let total: usize = doc.wb.sheets.iter().map(|s| s.comments.values().map(|c| 1 + c.replies.len()).sum::<usize>()).sum();
+        let mut tracker = self.comment_tracker.borrow_mut();
+        let state = match *tracker {
+            Some((id, base, last)) if id == doc_id => (id, base, last),
+            _ => (doc_id, total, None),
+        };
+        let added = total as i64 - state.1 as i64;
+        if state.2 != Some((total, added)) {
+            *tracker = Some((doc_id, state.1, Some((total, added))));
+            let payload = serde_json::json!({
+                "type": "gridcraft:comments-changed",
+                "totalComments": total,
+                "addedComments": added,
+            });
+            if let Ok(s) = serde_json::to_string(&payload)
+                && let Ok(val) = js_sys::JSON::parse(&s)
+            {
+                match &*self.save_target {
+                    SaveTarget::Parent { parent, origin } => {
+                        let _ = parent.post_message(&val, origin);
+                    }
+                    SaveTarget::Page(canvas) => {
+                        let init = web_sys::CustomEventInit::new();
+                        init.set_detail(&val);
+                        if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("gridcraft:comments-changed", &init) {
+                            let _ = canvas.dispatch_event(&ev);
+                        }
+                    }
+                }
+            }
+        } else {
+            *tracker = Some(state);
+        }
     }
 
     fn post_save(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -115,12 +192,76 @@ impl Bridge {
         Ok(())
     }
 
-    fn listen(&self, inbox: Inbox, ctx: egui::Context) {
+    fn listen(&self, _inbox: Inbox, ctx: egui::Context, canvas: &web_sys::HtmlCanvasElement) {
+        let ctx_open = ctx.clone();
+        let pending_open = self.pending_open.clone();
         self.host.listen(move |message| {
-            if let Message::Open { name, data } = message {
-                deliver_open(&inbox, &ctx, &name, &data);
+            if let Message::Open { name, data } = message
+                && let Some(item) = validate_open(&name, &data)
+            {
+                *pending_open.borrow_mut() = Some(item);
+                ctx_open.request_repaint();
             }
         });
+        let Some(window) = web_sys::window() else { return };
+        let expected_origin = window.location().origin().unwrap_or_default();
+        let queue = self.queue.clone();
+        let ctx_msg = ctx.clone();
+        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+            if ev.origin() != expected_origin {
+                return;
+            }
+            let Ok(json_str) = js_sys::JSON::stringify(&ev.data()) else { return };
+            let Some(s) = json_str.as_string() else { return };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) else { return };
+            if let Some(kind) = val.get("type").and_then(|v| v.as_str())
+                && let Some(event) = parse_host_event(kind, &val)
+            {
+                queue.borrow_mut().push(event);
+                ctx_msg.request_repaint();
+            }
+        });
+        let _ = window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref());
+        on_message.forget();
+
+        for kind in ["gridcraft:configure-ui", "gridcraft:request-save", "gridcraft:command", "gridcraft:set-author", "gridcraft:set-variables"] {
+            let queue = self.queue.clone();
+            let ctx_ev = ctx.clone();
+            let k = kind.to_string();
+            let cb = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |ev: web_sys::CustomEvent| {
+                let Ok(json_str) = js_sys::JSON::stringify(&ev.detail()) else { return };
+                let val = json_str.as_string().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default();
+                if let Some(event) = parse_host_event(&k, &val) {
+                    queue.borrow_mut().push(event);
+                    ctx_ev.request_repaint();
+                }
+            });
+            let _ = canvas.add_event_listener_with_callback(kind, cb.as_ref().unchecked_ref());
+            cb.forget();
+        }
+    }
+}
+
+fn parse_host_event(kind: &str, val: &serde_json::Value) -> Option<HostEvent> {
+    match kind {
+        "gridcraft:configure-ui" => {
+            let cfg_val = val.get("config").unwrap_or(val);
+            let cfg = serde_json::from_value::<UiConfig>(cfg_val.clone()).ok()?;
+            Some(HostEvent::ConfigureUi(cfg))
+        }
+        "gridcraft:request-save" => Some(HostEvent::RequestSave),
+        "gridcraft:command" => {
+            let command = val.get("command").and_then(|v| v.as_str())?.to_string();
+            let args = val.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+            Some(HostEvent::Command { command, args })
+        }
+        "gridcraft:set-author" => {
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let initials = val.get("initials").and_then(|v| v.as_str()).map(str::to_string);
+            Some(HostEvent::SetAuthor { name, initials })
+        }
+        "gridcraft:set-variables" => Some(HostEvent::SetVariables(val.clone())),
+        _ => None,
     }
 }
 
@@ -159,15 +300,14 @@ impl SaveTarget {
 /// The file an open message carries, pushed onto the inbox for the next frame, like a dropped
 /// file. A host's file is untrusted input: an oversized one is refused before it is copied into
 /// the app's memory (the data's own length, not the host's claim).
-fn deliver_open(inbox: &Inbox, ctx: &egui::Context, name: &str, data: &FileData) {
+fn validate_open(name: &str, data: &FileData) -> Option<(String, Vec<u8>)> {
     let FileData::Bytes(array) = data else {
         log::warn!("host file {name} came as a File; GridCraft reads bytes only; not opened");
-        return;
+        return None;
     };
     if data.size() > MAX_OPEN_BYTES as f64 {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
-        return;
+        return None;
     }
-    inbox.lock().unwrap_or_else(|e| e.into_inner()).push((open_name(name), array.to_vec()));
-    ctx.request_repaint();
+    Some((open_name(name), array.to_vec()))
 }

@@ -85,7 +85,10 @@ impl SheetApp {
             .unwrap_or_default();
         for (name, bytes) in arrived {
             let b64 = gridcraft_engine::io::base64_encode(&bytes);
-            match self.run("file.open", json!({"name": &name, "base64": &b64})) {
+            self.host_opening = true;
+            let res = self.run("file.open", json!({"name": &name, "base64": &b64}));
+            self.host_opening = false;
+            match res {
                 // A file picked from File › Open (web) arrives here: show it, not the Backstage.
                 Ok(r) => {
                     self.backstage = None;

@@ -86,6 +86,8 @@ impl SheetApp {
             parked: HashMap::new(),
             native_windows: false,
             arrange_windows: None,
+            ui_config: Default::default(),
+            host_opening: false,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
         }
@@ -216,21 +218,23 @@ impl SheetApp {
         updates_ui::show(self, &ctx);
         let t = theme::Tokens::get(&ctx);
         // A host can turn the File tab off while Backstage is already open: close it.
-        if !self.chrome.file_tab {
+        if !self.chrome.file_tab || self.ui_config.hide_file_tab || self.ui_config.lock_single_file {
             self.backstage = None;
         }
         // Keytips opened the File view (Alt, F): its letters keep working there.
         if self.backstage.is_none() || self.keytips.prefix().is_some() {
             self.ribbon_keys(&ctx);
         }
-        if self.chrome.title_bar {
+        if self.chrome.title_bar && !self.ui_config.hide_titlebar && !self.ui_config.review_mode {
             ribbon::title_bar(self, ui);
         }
         if self.backstage.is_some() {
             // File tab: the Backstage view replaces everything below the title bar.
             backstage::show(self, ui);
         } else {
-            ribbon::show(self, ui);
+            if !self.ui_config.hide_ribbon && !self.ui_config.review_mode {
+                ribbon::show(self, ui);
+            }
             widgets::notice_bar(self, ui);
             // Python mode edits only in the formula bar: it shows while a Python edit is open,
             // also when the preference hides it.

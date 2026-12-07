@@ -340,6 +340,11 @@ pub(crate) fn dispatch(app: &mut SheetApp, ctx: &egui::Context, key: Key, physic
         return false;
     }
     let Some(shortcut) = lookup(key, physical, m, mac) else { return false };
+    if let Shortcut::Run(id, _) = &shortcut
+        && !app.ui_config.is_action_enabled(id)
+    {
+        return false;
+    }
     let (active, anchor) = app.session.active().map(|d| (d.selection.active, d.selection.anchor)).unwrap_or_default();
     match shortcut {
         Shortcut::Run(id, params) => {

@@ -44,6 +44,7 @@ pub fn start() {
         // document and talks over DOM `CustomEvent`s on the canvas.
         let bridge = crate::host::Bridge::detect(&canvas);
         let app_bridge = bridge.clone();
+        let canvas_for_host = canvas.clone();
         let result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -60,9 +61,10 @@ pub fn start() {
                     }
                     let mut services = services(inbox.clone(), cc.egui_ctx.clone());
                     if let Some(bridge) = &app_bridge {
-                        bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
+                        bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone(), &canvas_for_host);
                     }
                     let mut app = SheetApp::new(session, services);
+                    app.ui_config = gridcraft_ui_egui::UiConfig::from_query_str(&query());
                     app.ui.system_theme = true;
                     // `?chrome=none|notitlebar|nofiletab`: a host that embeds the sheet in its own window and owns the files
                     // can leave the title bar and/or the File tab undrawn (`Chrome`, #1877). An unknown value keeps
@@ -94,13 +96,20 @@ pub fn start() {
                     SheetApp::setup_context_for_language(&cc.egui_ctx, false, app.ui.language);
                     if let Some(bridge) = &app_bridge {
                         prefs.keep_user_name(app.session.prefs.user_name.clone());
-                        if let Some(author) = query_param("author") {
-                            crate::host::Bridge::set_author(&mut app, &author);
+                        if let Some(author) = app.ui_config.author_name.clone() {
+                            let initials = app.ui_config.author_initials.clone();
+                            crate::host::Bridge::set_author_and_initials(&mut app, &author, initials.as_deref());
+                        } else if let Some(initials) = app.ui_config.author_initials.clone() {
+                            crate::host::Bridge::set_author_and_initials(&mut app, "", Some(&initials));
                         }
                         bridge.post_ready();
+                    } else if app.ui_config.author_name.is_some() || app.ui_config.author_initials.is_some() {
+                        let name = app.ui_config.author_name.clone().unwrap_or_default();
+                        let initials = app.ui_config.author_initials.clone();
+                        crate::host::Bridge::set_author_and_initials(&mut app, &name, initials.as_deref());
                     }
                     crate::api::install(&mut app, cc.egui_ctx.clone());
-                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs }))
+                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs, opening_now: None }))
                 }),
             )
             .await;
@@ -129,6 +138,7 @@ struct WebShell {
     inbox: Inbox,
     bridge: Option<crate::host::Bridge>,
     prefs: crate::prefs::PrefsSync,
+    opening_now: Option<(String, Vec<u8>)>,
 }
 
 fn local_storage() -> Option<web_sys::Storage> {
@@ -142,20 +152,64 @@ fn stored(key: &str) -> Option<String> {
 
 impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-        for f in dropped {
-            let inbox = self.inbox.clone();
-            let ctx = ctx.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.xlsx".into());
-                match f.bytes_async().await {
-                    Ok(bytes) => {
-                        inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
+        if let Some((name, bytes)) = self.opening_now.take() {
+            self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
+        } else if let Some(bridge) = &self.bridge
+            && let Some((name, bytes)) = bridge.take_pending_open()
+        {
+            self.opening_now = Some((name, bytes));
+            ctx.request_repaint();
+        }
+        if let Some(bridge) = &self.bridge {
+            for ev in bridge.take_events() {
+                match ev {
+                    crate::host::HostEvent::ConfigureUi(cfg) => {
+                        let name = cfg.author_name.clone();
+                        let initials = cfg.author_initials.clone();
+                        self.app.ui_config = cfg;
+                        if name.is_some() || initials.is_some() {
+                            crate::host::Bridge::set_author_and_initials(
+                                &mut self.app,
+                                name.as_deref().unwrap_or(""),
+                                initials.as_deref(),
+                            );
+                        }
+                    }
+                    crate::host::HostEvent::RequestSave => {
+                        let _ = self.app.run("file.save", serde_json::json!({}));
+                    }
+                    crate::host::HostEvent::Command { command, args } => {
+                        let _ = self.app.run(&command, args);
+                    }
+                    crate::host::HostEvent::SetAuthor { name, initials } => {
+                        crate::host::Bridge::set_author_and_initials(&mut self.app, &name, initials.as_deref());
+                    }
+                    crate::host::HostEvent::SetVariables(mut payload) => {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.entry("mark_clean").or_insert(serde_json::Value::Bool(true));
+                        }
+                        let _ = self.app.session.execute("edit.setVariables", payload);
                         ctx.request_repaint();
                     }
-                    Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
                 }
-            });
+            }
+        }
+        let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+        if !self.app.ui_config.lock_single_file {
+            for f in dropped {
+                let inbox = self.inbox.clone();
+                let ctx = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.xlsx".into());
+                    match f.bytes_async().await {
+                        Ok(bytes) => {
+                            inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
+                            ctx.request_repaint();
+                        }
+                        Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
+                    }
+                });
+            }
         }
         self.app.logic(ctx);
         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
@@ -181,6 +235,20 @@ impl eframe::App for WebShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.ui(ui);
+        let loading = self.opening_now.as_ref().map(|(n, _)| n.clone()).or_else(|| self.bridge.as_ref()?.loading_name());
+        if let Some(name) = loading {
+            egui::Area::new(egui::Id::NULL.with("host_open_loading"))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Opening {name}…"));
+                        });
+                    });
+                });
+        }
         if let Some(bridge) = &self.bridge {
             bridge.sync(&mut self.app);
         }

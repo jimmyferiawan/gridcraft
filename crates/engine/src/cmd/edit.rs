@@ -59,6 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             range_fill
         ),
+        cmd!("edit.setVariables", "Set Template Variables", ["Edit"], None, "{variables?, tables?, mark_clean?}", has_doc, set_variables),
         cmd!(noundo "selection.set", "Select", [], None, "{range: \"A1:B2,D4\" | cell, active?: \"A1\", sheet?}", has_doc, selection_set),
         cmd!(noundo "selection.move", "Move Selection", [], None, "{dr, dc, extend?: bool, jump?: bool (Ctrl+arrow), page?: bool}", has_doc, selection_move),
         cmd!(noundo "selection.next", "Next Cell in Selection", [], None, "{forward?: true, byRow?: false} (Enter/Tab inside a selection)", has_doc, selection_next),
@@ -469,6 +470,158 @@ fn format_painter(s: &mut Session, p: &Json) -> Result<Json> {
 fn begin_edit(s: &mut Session, _: &Json) -> Result<Json> {
     s.ui_requests.push(crate::UiRequest::EditCell(None));
     ok()
+}
+
+fn json_to_str(v: &Json) -> String {
+    match v {
+        Json::String(s) => s.clone(),
+        Json::Number(n) => n.to_string(),
+        Json::Bool(b) => b.to_string(),
+        Json::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn set_variables(s: &mut Session, p: &Json) -> Result<Json> {
+    let mut pairs = Vec::new();
+    if let Some(vars) = p.get("variables").and_then(Json::as_object) {
+        for (k, v) in vars {
+            let needle = if k.contains('{') || k.contains('[') { k.clone() } else { format!("{{{{{k}}}}}") };
+            pairs.push((needle, json_to_str(v)));
+        }
+    }
+
+    let mut tables = Vec::new();
+    if let Some(tbls) = p.get("tables").and_then(Json::as_object) {
+        for (name, arr_val) in tbls {
+            if let Some(arr) = arr_val.as_array() {
+                let rows: Vec<serde_json::Map<String, Json>> = arr.iter().filter_map(|x| x.as_object().cloned()).collect();
+                tables.push((name.clone(), rows));
+            }
+        }
+    }
+
+    let mut replaced = 0usize;
+
+    // 1. Expand repeating table rows per sheet
+    for (name, rows_data) in &tables {
+        let prefix = format!("{{{{{name}.");
+        let sheet_count = s.doc()?.wb.sheets.len();
+        for sh_idx in 0..sheet_count {
+            let found_row = {
+                let d = s.doc()?;
+                let sh = &d.wb.sheets[sh_idx];
+                sh.cells.iter().find_map(|(c, cell)| match &cell.value {
+                    Value::Text(t) if t.contains(&prefix) => Some(c.row),
+                    _ => None,
+                })
+            };
+            let Some(tmpl_row) = found_row else { continue };
+            let tmpl_cells: Vec<(u32, Cell)> = {
+                let d = s.doc()?;
+                d.wb.sheets[sh_idx]
+                    .cells
+                    .iter()
+                    .filter(|(c, _)| c.row == tmpl_row)
+                    .map(|(c, cell)| (c.col, cell.clone()))
+                    .collect()
+            };
+            if rows_data.len() > 1 {
+                let extra = rows_data.len() - 1;
+                let sheet_name = s.doc()?.wb.sheets[sh_idx].name.clone();
+                let _ = s.execute("sheet.activate", json!({ "sheet": sheet_name }));
+                let target = CellRef::new(tmpl_row + 1, 0).a1();
+                let _ = s.execute("selection.set", json!({ "cell": format!("{target}:{target}") }));
+                let _ = s.execute("home.insertRows", json!({ "count": extra }));
+            }
+            edit(s, |cx| {
+                let mut touched = Vec::new();
+                {
+                    let sh = cx.sheet_mut(sh_idx)?;
+                    if rows_data.is_empty() {
+                        for (col, _) in &tmpl_cells {
+                            let c = CellRef::new(tmpl_row, *col);
+                            sh.remove_cell(c);
+                            touched.push(c);
+                        }
+                    } else {
+                        for (offset, row_obj) in rows_data.iter().enumerate() {
+                            let target_row = tmpl_row + offset as u32;
+                            for (col, tmpl_cell) in &tmpl_cells {
+                                let mut new_cell = tmpl_cell.clone();
+                                if let Value::Text(t) = &tmpl_cell.value {
+                                    let mut out = t.to_string();
+                                    for (k, v) in row_obj {
+                                        out = out.replace(&format!("{{{{{name}.{k}}}}}"), &json_to_str(v));
+                                    }
+                                    if out.as_str() != &**t {
+                                        replaced += 1;
+                                    }
+                                    new_cell.value = Value::Text(out.into());
+                                }
+                                let c = CellRef::new(target_row, *col);
+                                sh.set_cell(c, new_cell);
+                                touched.push(c);
+                            }
+                        }
+                    }
+                }
+                for c in touched {
+                    cx.touch(sh_idx, c);
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    // 2. Replace scalar variables across all sheets
+    if !pairs.is_empty() {
+        edit(s, |cx| {
+            let sheet_count = cx.wb.sheets.len();
+            for sh_idx in 0..sheet_count {
+                let updates: Vec<(CellRef, Cell)> = cx.wb.sheets[sh_idx]
+                    .cells
+                    .iter()
+                    .filter_map(|(c, cell)| {
+                        let Value::Text(t) = &cell.value else { return None };
+                        let mut out = t.to_string();
+                        for (needle, with) in &pairs {
+                            if out.contains(needle.as_str()) {
+                                out = out.replace(needle.as_str(), with.as_str());
+                            }
+                        }
+                        if out.as_str() != &**t {
+                            let mut next = cell.clone();
+                            next.value = Value::Text(out.into());
+                            Some((c, next))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut touched = Vec::with_capacity(updates.len());
+                {
+                    let sh = cx.sheet_mut(sh_idx)?;
+                    for (c, cell) in updates {
+                        sh.set_cell(c, cell);
+                        touched.push(c);
+                        replaced += 1;
+                    }
+                }
+                for c in touched {
+                    cx.touch(sh_idx, c);
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    if bool_param(p, "mark_clean").unwrap_or(false)
+        && let Ok(d) = s.doc_mut()
+    {
+        d.saved = d.wb.clone();
+    }
+    Ok(json!({ "replaced": replaced }))
 }
 
 #[cfg(test)]

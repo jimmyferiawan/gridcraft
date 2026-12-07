@@ -28,10 +28,16 @@ impl SheetApp {
         }
         for action in actions {
             match action {
-                keytips::Action::Tab("File") => self.open_backstage(backstage::Page::Home),
+                keytips::Action::Tab("File") => {
+                    if self.ui_config.is_shortcut_allowed("Alt+F") && self.ui_config.is_tab_visible("file") {
+                        self.open_backstage(backstage::Page::Home);
+                    }
+                }
                 keytips::Action::Tab(tab) => {
-                    self.run_or_alert("ui.ribbonTab", json!({"tab": tab}));
-                    self.ui.ribbon_collapsed = false;
+                    if self.ui_config.is_tab_visible(tab) {
+                        self.run_or_alert("ui.ribbonTab", json!({"tab": tab}));
+                        self.ui.ribbon_collapsed = false;
+                    }
                 }
                 keytips::Action::Command(id @ ("edit.copy" | "edit.cut")) => self.copy_to_clipboard(ctx, id),
                 keytips::Action::Command("edit.paste") => self.paste_from_clipboard(),

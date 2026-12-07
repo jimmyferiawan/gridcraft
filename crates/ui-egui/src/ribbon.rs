@@ -65,12 +65,12 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.add_space(8.0);
-                    if app.chrome.file_tab {
+                    if app.chrome.file_tab && app.ui_config.is_tab_visible("file") {
                         file_menu(app, ui);
                     }
-                    let mut tabs: Vec<&str> = TABS.to_vec();
+                    let mut tabs: Vec<&str> = TABS.iter().copied().filter(|t| app.ui_config.is_tab_visible(t)).collect();
                     let ctx_tabs = contextual_tabs(app);
-                    tabs.extend(ctx_tabs.iter());
+                    tabs.extend(ctx_tabs.iter().copied().filter(|t| app.ui_config.is_tab_visible(t)));
                     for tab in tabs {
                         let active = app.ui.ribbon_tab == tab;
                         let contextual = ctx_tabs.contains(&tab);

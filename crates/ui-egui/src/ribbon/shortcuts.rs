@@ -3,6 +3,10 @@ use super::{Key, Modifiers, SheetApp, json};
 /// Command-key shortcuts when the grid has focus.
 pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
     let shift = m.shift;
+    let combo = if shift { format!("Ctrl+Shift+{}", key.name()) } else { format!("Ctrl+{}", key.name()) };
+    if !app.ui_config.is_shortcut_allowed(&combo) {
+        return;
+    }
     let id: Option<(&str, serde_json::Value)> = match key {
         Key::B => Some(("home.bold", json!({}))),
         Key::I => Some(("home.italic", json!({}))),
