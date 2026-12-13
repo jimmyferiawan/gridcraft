@@ -153,11 +153,14 @@ fn stored(key: &str) -> Option<String> {
 
 impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut opened_name: Option<String> = None;
         if let Some((name, bytes)) = self.opening_now.take() {
+            opened_name = Some(name.clone());
             self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
         } else if let Some(bridge) = &self.bridge
             && let Some((name, bytes)) = bridge.take_pending_open()
         {
+            bridge.post_json("gridcraft:opening", &serde_json::json!({ "type": "gridcraft:opening", "name": name }));
             self.opening_now = Some((name, bytes));
             ctx.request_repaint();
         }
@@ -213,6 +216,11 @@ impl eframe::App for WebShell {
             }
         }
         self.app.logic(ctx);
+        if let Some(bridge) = &self.bridge
+            && let Some(name) = opened_name
+        {
+            bridge.post_json("gridcraft:opened", &serde_json::json!({ "type": "gridcraft:opened", "name": name }));
+        }
         self.app.close_path(ctx);
         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
         let changed = self.prefs.changed(&self.app);

@@ -164,24 +164,28 @@ impl Bridge {
                 "totalComments": total,
                 "addedComments": added,
             });
-            if let Ok(s) = serde_json::to_string(&payload)
-                && let Ok(val) = js_sys::JSON::parse(&s)
-            {
-                match &*self.save_target {
-                    SaveTarget::Parent { parent, origin } => {
-                        let _ = parent.post_message(&val, origin);
-                    }
-                    SaveTarget::Page(canvas) => {
-                        let init = web_sys::CustomEventInit::new();
-                        init.set_detail(&val);
-                        if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict("gridcraft:comments-changed", &init) {
-                            let _ = canvas.dispatch_event(&ev);
-                        }
+            self.post_json("gridcraft:comments-changed", &payload);
+        } else {
+            *tracker = Some(state);
+        }
+    }
+
+    pub fn post_json(&self, kind: &str, payload: &serde_json::Value) {
+        if let Ok(s) = serde_json::to_string(payload)
+            && let Ok(val) = js_sys::JSON::parse(&s)
+        {
+            match &*self.save_target {
+                SaveTarget::Parent { parent, origin } => {
+                    let _ = parent.post_message(&val, origin);
+                }
+                SaveTarget::Page(canvas) => {
+                    let init = web_sys::CustomEventInit::new();
+                    init.set_detail(&val);
+                    if let Ok(ev) = web_sys::CustomEvent::new_with_event_init_dict(kind, &init) {
+                        let _ = canvas.dispatch_event(&ev);
                     }
                 }
             }
-        } else {
-            *tracker = Some(state);
         }
     }
 
